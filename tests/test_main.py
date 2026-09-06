@@ -5,16 +5,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from fastapi.testclient import TestClient
 
-from app.main import DB_PATH, app, init_db
+from app.main import app, get_db, init_db
 
 client = TestClient(app)
 
 
 def setup_function():
-    # fresh DB per test for isolation
-    if DB_PATH.exists():
-        DB_PATH.unlink()
+    # fresh table per test for isolation; requires a running Postgres
+    # (see README — `docker compose up -d postgres`)
     init_db()
+    with get_db() as conn:
+        conn.execute("TRUNCATE TABLE readings")
 
 
 def test_health():
@@ -64,3 +65,9 @@ def test_dashboard_summary_shape():
     body = r.json()
     assert "total_readings" in body
     assert "request_latency_p99_ms" in body
+
+
+def test_metrics_endpoint_exposes_prometheus_format():
+    r = client.get("/metrics")
+    assert r.status_code == 200
+    assert "http_request_duration_seconds" in r.text

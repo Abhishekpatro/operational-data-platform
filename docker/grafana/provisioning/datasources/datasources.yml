@@ -1,0 +1,21 @@
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+
+  - name: PostgreSQL
+    type: postgres
+    access: proxy
+    url: postgres:5432
+    database: odp
+    user: odp
+    secureJsonData:
+      password: odp
+    jsonData:
+      sslmode: disable
+      postgresVersion: 1500
+      timescaledb: false

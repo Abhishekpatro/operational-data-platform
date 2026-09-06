@@ -1,60 +1,76 @@
 """
 Operational Data Platform
 --------------------------
-A lightweight demo of a telemetry ingestion + query API, modeled after
-industrial sensor monitoring pipelines: high-frequency time-series writes,
-range-aggregated reads, and a health/metrics surface for dashboards.
+Telemetry ingestion + query API for high-frequency time-series data
+(industrial sensor monitoring pattern): decoupled ingest/query paths,
+a PostgreSQL schema indexed for time-range aggregation, Prometheus
+request metrics, and a dashboard-summary endpoint for Grafana.
 
-Run:
+Run (full stack):
+    docker compose up --build
+
+Run (API only, against a local Postgres):
+    export DATABASE_URL=postgresql://odp:odp@localhost:5432/odp
     uvicorn app.main:app --reload
 
 Docs:
     http://127.0.0.1:8000/docs
 """
-import sqlite3
+import os
 import time
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timezone
-from pathlib import Path
 from statistics import mean
 
+import psycopg
+from psycopg_pool import ConnectionPool
 from fastapi import FastAPI, HTTPException, Query
+from prometheus_fastapi_instrumentator import Instrumentator
 from pydantic import BaseModel, Field
 
-DB_PATH = Path(__file__).parent / "telemetry.db"
+DATABASE_URL = os.environ.get(
+    "DATABASE_URL", "postgresql://odp:odp@localhost:5432/odp"
+)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    init_db()
+    yield
+    pool.close()
+
 
 app = FastAPI(
     title="Operational Data Platform",
     description="High-frequency telemetry ingestion and query API.",
-    version="0.1.0",
+    version="0.2.0",
+    lifespan=lifespan,
 )
 
 # ---------------------------------------------------------------------------
-# Storage — SQLite standing in for PostgreSQL, with the same shape of schema
-# (indexed on sensor_id + timestamp for fast range queries).
+# Storage — PostgreSQL, indexed on (sensor_id, recorded_at) to match the
+# time-range queries the API actually serves.
 # ---------------------------------------------------------------------------
+
+pool = ConnectionPool(DATABASE_URL, min_size=2, max_size=20, open=False)
 
 
 @contextmanager
 def get_db():
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    try:
+    with pool.connection() as conn:
         yield conn
-        conn.commit()
-    finally:
-        conn.close()
 
 
 def init_db():
+    pool.open(wait=True, timeout=30)
     with get_db() as conn:
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS readings (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id BIGSERIAL PRIMARY KEY,
                 sensor_id TEXT NOT NULL,
-                value REAL NOT NULL,
-                recorded_at TEXT NOT NULL
+                value DOUBLE PRECISION NOT NULL,
+                recorded_at TIMESTAMPTZ NOT NULL
             )
             """
         )
@@ -63,10 +79,13 @@ def init_db():
         )
 
 
-init_db()
+# Prometheus metrics — request count, latency histogram (used for p99 in
+# Grafana via histogram_quantile), exposed on /metrics.
+Instrumentator().instrument(app).expose(app, endpoint="/metrics")
 
-# Rolling in-memory request-latency window, mirroring the observability
-# instrumentation described in the platform this demo is modeled on.
+# Rolling in-memory request-latency window backing /dashboard/summary, in
+# addition to the Prometheus histogram, so the dashboard endpoint works
+# standalone without a Prometheus scrape.
 _latency_window: list[float] = []
 _MAX_WINDOW = 500
 
@@ -128,13 +147,14 @@ def ingest(batch: ReadingBatch):
         raise HTTPException(400, "readings must not be empty")
     now = datetime.now(timezone.utc)
     with get_db() as conn:
-        conn.executemany(
-            "INSERT INTO readings (sensor_id, value, recorded_at) VALUES (?, ?, ?)",
-            [
-                (r.sensor_id, r.value, (r.recorded_at or now).isoformat())
-                for r in batch.readings
-            ],
-        )
+        with conn.cursor() as cur:
+            cur.executemany(
+                "INSERT INTO readings (sensor_id, value, recorded_at) VALUES (%s, %s, %s)",
+                [
+                    (r.sensor_id, r.value, r.recorded_at or now)
+                    for r in batch.readings
+                ],
+            )
     return {"ingested": len(batch.readings)}
 
 
@@ -146,30 +166,33 @@ def get_metrics(
 ):
     """Aggregated stats over a time range — the query pattern the API layer
     is optimized for (indexed on sensor_id, recorded_at)."""
+    query = "SELECT value, recorded_at FROM readings WHERE sensor_id = %s"
+    params: list = [sensor_id]
+    if since:
+        query += " AND recorded_at >= %s"
+        params.append(since)
+    if until:
+        query += " AND recorded_at <= %s"
+        params.append(until)
+
     with get_db() as conn:
-        query = "SELECT value, recorded_at FROM readings WHERE sensor_id = ?"
-        params: list = [sensor_id]
-        if since:
-            query += " AND recorded_at >= ?"
-            params.append(since.isoformat())
-        if until:
-            query += " AND recorded_at <= ?"
-            params.append(until.isoformat())
-        rows = conn.execute(query, params).fetchall()
+        with conn.cursor() as cur:
+            cur.execute(query, params)
+            rows = cur.fetchall()
 
     if not rows:
         raise HTTPException(404, f"no readings found for sensor_id={sensor_id}")
 
-    values = [r["value"] for r in rows]
-    timestamps = sorted(r["recorded_at"] for r in rows)
+    values = [r[0] for r in rows]
+    timestamps = sorted(r[1] for r in rows)
     return MetricsSummary(
         sensor_id=sensor_id,
         count=len(values),
         min=min(values),
         max=max(values),
         avg=round(mean(values), 4),
-        window_start=timestamps[0],
-        window_end=timestamps[-1],
+        window_start=timestamps[0].isoformat(),
+        window_end=timestamps[-1].isoformat(),
     )
 
 
@@ -178,10 +201,11 @@ def dashboard_summary():
     """A stand-in for what a Grafana panel would query: request latency
     percentiles plus overall ingestion volume."""
     with get_db() as conn:
-        total = conn.execute("SELECT COUNT(*) AS c FROM readings").fetchone()["c"]
-        sensors = conn.execute(
-            "SELECT COUNT(DISTINCT sensor_id) AS c FROM readings"
-        ).fetchone()["c"]
+        with conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) FROM readings")
+            total = cur.fetchone()[0]
+            cur.execute("SELECT COUNT(DISTINCT sensor_id) FROM readings")
+            sensors = cur.fetchone()[0]
 
     latencies = sorted(_latency_window)
     p99 = latencies[int(len(latencies) * 0.99) - 1] if latencies else 0.0
