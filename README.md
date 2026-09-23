@@ -1,16 +1,19 @@
 # Operational Data Platform
 
-A high-frequency telemetry ingestion and analytics platform, modeled on the
-pattern used to monitor industrial and IoT sensor fleets: thousands of
-devices pushing readings continuously, an API that has to absorb that write
-volume without falling over, range-aggregated queries for operators to ask
-"what did sensor X do between these two times," and a live dashboard that
-answers "is the system healthy right now." The problem this solves is the
-one every telemetry system eventually hits: write and read traffic have
-completely different shapes (a firehose of small inserts vs. bursty
-range-scans), so a schema and API tuned for one is bad at the other — this
-platform separates them on purpose, and adds a batch layer for the
-"aggregate everything" workload that fits neither.
+Telemetry ingestion and analytics for high-frequency sensor data, built
+around a pattern I kept running into: an industrial or IoT sensor fleet
+pushes readings constantly, and an API somewhere has to absorb that
+without falling over, while operators still need to ask "what did sensor
+X do between 2 and 3pm" and a dashboard needs to show "is everything okay
+right now" without lagging behind.
+
+The tricky part is that writes and reads don't look anything alike here.
+Writes are a firehose of small inserts, one reading at a time, all day.
+Reads are bursty range-scans or full-table rollups. Build one schema and
+API for both and you end up mediocre at each. So this project splits them
+on purpose — ingestion never touches aggregation logic, and the "roll up
+everything" workload gets its own batch layer instead of getting bolted
+onto the API.
 
 ## Architecture
 
@@ -62,48 +65,51 @@ platform separates them on purpose, and adds a batch layer for the
                  └─────────────────────────────────────┘
 ```
 
-Data flows one direction on the write path (source → API → Postgres) and
-fans out on the read side: ad-hoc range queries go straight to Postgres
-through the API, whole-table rollups go through Spark, and both the API's
-own request metrics and the resulting table data are what Grafana renders.
+Writes only ever go one way: source → API → Postgres. Reads fan out —
+a one-off range query goes straight through the API to Postgres, the
+"every sensor, every hour" rollup goes through Spark instead, and Grafana
+sits on top of both, pulling live request metrics from Prometheus and
+table data straight from Postgres.
 
 ## Performance
 
-Measured locally with [`analytics/loadtest.py`](analytics/loadtest.py) — 2,000
-requests at 50 concurrent clients, against the full `docker compose` stack
-(API + Postgres, both in containers) on a single developer machine, not
-a production cluster:
+I ran [`analytics/loadtest.py`](analytics/loadtest.py) against the full
+`docker compose` stack (API + Postgres, both containerized) on my own
+machine — 2,000 requests at 50 concurrent clients. Not a production
+cluster, just a laptop, so treat these as a baseline, not a ceiling:
 
 | Endpoint | Throughput | p50 | p95 | p99 | Max |
 |---|---|---|---|---|---|
 | `POST /ingest` | 681 req/s | 70 ms | 101 ms | 137 ms | 153 ms |
 | `GET /metrics/{sensor_id}` | 763 req/s | 63 ms | 92 ms | 104 ms | 125 ms |
 
-What that means concretely:
-- **Sub-second response times under concurrent load** — worst-case latency
-  across 4,000 requests at 50-way concurrency was 153 ms, well under a
-  second, with no request failures.
-- **Grafana dashboard refresh is set to 1 second** (`refresh: "1s"` in
-  [`docker/grafana/provisioning/dashboards/operational-data-platform.json`](docker/grafana/provisioning/dashboards/operational-data-platform.json)),
-  and the panels backing it (Prometheus request-rate/latency, Postgres
-  ingestion counts) are cheap enough to recompute at that interval.
-- **p99 here is 104–137 ms, not single-digit milliseconds.** That's the
-  honest number for a Python/FastAPI process talking to a containerized
-  Postgres over a Docker bridge network with a small connection pool
-  (`min_size=2, max_size=20`) and no read caching. Getting to single-digit
-  p99 at this concurrency would mean profiling where that time actually
-  goes (connection acquisition vs. query planning vs. serialization),
-  likely moving to async I/O end-to-end (`asyncpg` instead of the sync
-  `psycopg` pool used here), and testing on real hardware instead of a
-  laptop's Docker Desktop VM. That's a "future improvements" item below,
-  not a claim I'm making about the current numbers.
-- Raw per-request latency percentiles are also exposed live via
-  Prometheus's `http_request_duration_seconds` histogram, queryable in
-  Grafana with `histogram_quantile(0.99, ...)` — the same mechanism a
-  production on-call dashboard would use.
+A few honest notes on what these numbers actually mean:
 
-Reproduce it yourself: `docker compose up -d`, then
-`python analytics/loadtest.py` (see [Run it locally](#run-it-locally)).
+Response times stay well under a second even at 50-way concurrency — the
+worst request across 4,000 of them was 153ms, and nothing failed. The
+Grafana dashboard refreshes every second (see the `refresh: "1s"` setting
+in [`docker/grafana/provisioning/dashboards/operational-data-platform.json`](docker/grafana/provisioning/dashboards/operational-data-platform.json)),
+and it can actually keep up because the panels behind it are cheap —
+Prometheus range queries and indexed Postgres counts, nothing that scans
+the whole table.
+
+What I won't do is round these down to "single-digit milliseconds" —
+p99 sits at 104-137ms, and that's the real number for a synchronous
+`psycopg` pool talking to Postgres over a Docker bridge network with no
+caching in front of it. Getting that lower would mean actually profiling
+where the time goes (connection acquisition vs. query planning vs.
+serialization), probably switching to async I/O end to end (`asyncpg`
+instead of the sync pool I'm using now), and testing on real hardware
+instead of Docker Desktop's VM. That's in the future-improvements list
+below, not something I'm claiming already works.
+
+Per-request latency percentiles are also live in Prometheus via the
+`http_request_duration_seconds` histogram, queryable in Grafana with
+`histogram_quantile(0.99, ...)` — same approach a real on-call dashboard
+would use.
+
+Want to check these numbers yourself? `docker compose up -d`, then
+`python analytics/loadtest.py` (full steps below).
 
 ## Tech stack
 
@@ -117,7 +123,7 @@ Reproduce it yourself: `docker compose up -d`, then
 
 ## Run it locally
 
-Requires Docker and Docker Compose.
+You'll need Docker and Docker Compose installed.
 
 ```bash
 git clone https://github.com/Abhishekpatro/operational-data-platform.git
@@ -126,10 +132,10 @@ cd operational-data-platform
 # 1. Bring up the full stack: Postgres, the API, Prometheus, Grafana
 docker compose up -d --build
 
-# 2. Confirm the API is healthy and Postgres is wired up
+# 2. Confirm the API is healthy and talking to Postgres
 curl http://localhost:8000/health
 
-# 3. Push some sample readings
+# 3. Push a couple of sample readings
 curl -X POST http://localhost:8000/ingest \
   -H 'Content-Type: application/json' \
   -d '{"readings":[{"sensor_id":"sensor-1","value":42.0}]}'
@@ -137,29 +143,29 @@ curl -X POST http://localhost:8000/ingest \
 # 4. Query it back
 curl http://localhost:8000/metrics/sensor-1
 
-# 5. Check Prometheus is scraping the API
+# 5. Check that Prometheus is actually scraping the API
 open http://localhost:9090/targets
 
-# 6. Open Grafana — the "Operational Data Platform" dashboard is
-#    provisioned automatically (no manual setup needed)
+# 6. Open Grafana — the "Operational Data Platform" dashboard loads on
+#    its own, nothing to click through to set it up
 open http://localhost:3000
-# login: admin / admin (or browse anonymously — enabled for this demo)
+# login: admin / admin (or just browse anonymously, it's enabled here)
 ```
 
-To run the batch analytics job (hourly per-sensor rollups via PySpark,
-written to `hourly_aggregates` in Postgres):
+If you want to run the batch job too (hourly per-sensor rollups via
+PySpark, written to `hourly_aggregates` in Postgres):
 
 ```bash
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r analytics/requirements.txt
-# PySpark needs Java 11+; on macOS with Homebrew:
+# PySpark wants Java 11+ — on macOS with Homebrew:
 #   brew install openjdk@17
 #   export JAVA_HOME=/opt/homebrew/opt/openjdk@17
 export DATABASE_URL=postgresql://odp:odp@localhost:5432/odp
 python analytics/spark_aggregate.py
 ```
 
-Run the test suite (needs Postgres reachable, e.g. via `docker compose up -d postgres`):
+And the test suite (needs Postgres reachable — `docker compose up -d postgres` is enough):
 
 ```bash
 pip install -r requirements.txt
@@ -169,80 +175,80 @@ pytest
 
 ## Key design decisions
 
-- **Decoupled read/write paths.** `/ingest` only writes; `/metrics/{id}` and
-  `/dashboard/summary` only read and aggregate. This is what lets ingestion
-  and query load scale independently — a burst of writes doesn't have to
-  compete with a dashboard poll for the same code path or lock.
+**Ingestion and querying don't share a code path.** `/ingest` only
+writes, `/metrics/{id}` and `/dashboard/summary` only read. A burst of
+writes shouldn't make a dashboard poll slower, and vice versa — keeping
+them apart is what makes that true.
 
-- **PostgreSQL, not a bespoke time-series store, at this scale.** A
-  time-series database (TimescaleDB, InfluxDB) buys you automatic
-  partitioning, retention policies, and time-bucketed aggregation
-  functions — real advantages at high cardinality and long retention. At
-  this stage the workload is a single append-only table with one
-  composite index; plain Postgres gives that for free, with the
-  operational simplicity of one well-understood engine (standard backups,
-  tooling, hosting) instead of a specialized one. `(sensor_id,
-  recorded_at)` is a real path to TimescaleDB later — it's a Postgres
-  extension, so the schema and queries mostly carry over.
+**Postgres, not a dedicated time-series database, at this size.**
+Something like TimescaleDB or InfluxDB gets you automatic partitioning,
+retention policies, time-bucketed aggregates — genuinely useful once
+you're at real scale. Right now this is one append-only table with a
+single composite index, and plain Postgres handles that without asking
+me to run a second specialized system. If the data volume ever justifies
+it, TimescaleDB is a Postgres extension, so most of the schema and
+queries would carry over unchanged — I'm not backing myself into a
+corner by starting here.
 
-- **The index matches the actual query shape.** `readings` is indexed on
-  `(sensor_id, recorded_at)` because every read query filters by sensor
-  and then by a time range — that's the composite index Postgres can use
-  for both the filter and the range scan in one pass, instead of scanning
-  and filtering separately.
+**The index follows the query, not the other way around.** `readings` is
+indexed on `(sensor_id, recorded_at)` because that's exactly what every
+read filters on — sensor first, then a time window. One composite index
+covers both.
 
-- **Prometheus + a hand-rolled latency window, not just one or the
-  other.** `prometheus-fastapi-instrumentator` gives production-shape
-  metrics (`/metrics`, histogram buckets, `histogram_quantile` in Grafana)
-  for free. The in-process rolling window backing `/dashboard/summary`
-  means that endpoint still reports a live p99 even if Prometheus isn't
-  running — useful for the "just run the API" path, and it's what an
-  actual synchronous request handler can compute cheaply without a
-  metrics backend as a hard dependency.
+**Prometheus and a homemade latency window, both.**
+`prometheus-fastapi-instrumentator` gives me a `/metrics` endpoint with
+real histograms almost for free, and that's what backs the Grafana p99
+panel. But I also kept a small in-process rolling window for
+`/dashboard/summary`, so that endpoint still reports a live p99 even if
+Prometheus isn't running — I didn't want the API's own health check to
+depend on a separate service being up.
 
-- **A separate batch layer (PySpark) instead of computing rollups in the
-  API.** `/metrics/{id}` answers "give me stats for one sensor, one
-  range" — an indexed, selective query. "Compute hourly stats for every
-  sensor" is a full-table scan-and-groupby; running that inline on the
-  OLTP path would compete with ingestion for the same connection pool and
-  get slower as the table grows. Spark is the standard tool for
-  that shape of batch aggregation and is what this would look like if the
-  per-sensor cardinality or retention grew large enough that "just run a
-  GROUP BY in Postgres" stopped being fast enough.
+**PySpark for the rollups, not a GROUP BY bolted onto the API.**
+`/metrics/{id}` is a narrow, indexed query for one sensor. "Give me
+hourly stats for every sensor" is a completely different shape of
+work — a full-table scan and group-by that would compete with live
+ingestion for the same connection pool if I ran it inline. Spark is the
+standard tool once that aggregation stops being something you can just
+run as a query, and it's a natural place to grow into streaming later if
+the batch cadence ever isn't fast enough.
 
-- **Connection pooling (`psycopg_pool`), not one connection per request.**
-  Under concurrent load, opening a fresh TCP+auth handshake to Postgres
-  per request dominates latency. A bounded pool (`min_size=2,
-  max_size=20`) amortizes that cost — visible directly in the load test
-  numbers above.
+**A connection pool instead of a connection per request.** Opening a
+fresh TCP handshake and authenticating to Postgres on every single
+request is the kind of thing that quietly kills your latency under
+concurrency. `psycopg_pool` with a small bounded pool (2-20 connections)
+avoids that, and it shows directly in the load test numbers above.
 
-- **Docker Compose over a single container.** The four moving pieces
-  (API, database, metrics scraper, dashboard) each have a different
-  lifecycle and failure mode; Compose lets each run as what it actually
-  is (a stateful DB with a health check gating startup order, a stateless
-  API, two observability sidecars) instead of hiding that behind one
-  process.
+**Docker Compose instead of cramming everything into one container.**
+The API, database, metrics scraper, and dashboard all have different
+lifecycles — Postgres needs a health check before anything else starts,
+the API is stateless, Prometheus and Grafana are sidecars. Compose lets
+each of those be what it actually is instead of pretending they're one
+process.
 
 ## Future improvements
 
-- **Async database access end-to-end** (`asyncpg` instead of the current
-  synchronous `psycopg_pool`) to get FastAPI's async request handling
-  actually non-blocking on the DB call, which is the most likely lever to
-  bring p99 down from ~100ms toward single digits.
-- **Kafka (or another log) in front of `/ingest`** so the API can accept
-  writes even if Postgres is briefly unavailable, and so ingestion rate
-  and database write rate can be scaled independently — see
-  `INTERVIEW_PREP.md` for the fuller design.
-- **TimescaleDB** (as a Postgres extension) once retention and
-  cardinality justify automatic partitioning and time-bucketed
-  aggregates over the current single-table-plus-index approach.
-- **Idempotent ingestion** (a dedupe key per reading) to make retried
-  writes from flaky clients safe.
-- **Authentication** on `/ingest` (API keys or mTLS per device) — there
-  is currently none, which is fine for a local demo and not fine for
-  anything internet-facing.
-- **Alerting rules in Prometheus/Grafana** (e.g. p99 latency above a
-  threshold, ingestion rate dropping to zero) — metrics are collected
-  today but nothing pages on them yet.
-- **A real load-testing tool** (k6 or Locust) in CI to catch latency
-  regressions, replacing the one-off script in `analytics/loadtest.py`.
+Things I know are missing, roughly in the order I'd tackle them:
+
+- **Async database access end to end** — swap the current synchronous
+  `psycopg_pool` for `asyncpg` so FastAPI's async handlers are actually
+  non-blocking on the DB call. Probably the single biggest lever to pull
+  p99 down from ~100ms toward single digits.
+- **A queue (Kafka or similar) in front of `/ingest`** — right now a
+  write during a Postgres outage just fails and the reading is gone.
+  Putting a durable log in front means the API can accept and ack writes
+  even when the database is briefly unavailable, and ingestion rate and
+  database write rate can scale independently of each other.
+- **TimescaleDB**, once retention and per-sensor cardinality actually get
+  big enough that a single B-tree index and a manual cleanup job stop
+  cutting it.
+- **Idempotent ingestion** — a dedupe key per reading, so a client that
+  retries a timed-out POST doesn't silently double-insert.
+- **Authentication on `/ingest`** — there's none right now, which is
+  fine for a local demo and not okay for anything actually exposed to
+  the internet.
+- **Alerting on top of the metrics that already exist** — p99 crossing a
+  threshold, ingestion dropping to zero, that kind of thing. The data's
+  there in Prometheus, nothing pages on it yet.
+- **A proper load-testing setup in CI** (k6 or Locust) instead of the
+  one-off script in `analytics/loadtest.py`, so latency regressions get
+  caught before they ship.
